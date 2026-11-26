@@ -50,6 +50,7 @@ $apps = @{
     "Access"     = $false
     "Publisher"  = $false
     "OneNote"    = $false
+    "Lync"       = $false
     "OneDrive"   = $false
     "Teams"      = $false
     "Visio"      = $false
