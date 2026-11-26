@@ -5,6 +5,146 @@ Add-Type -AssemblyName System.Drawing
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $setupExe   = Join-Path $scriptRoot "setup.exe"
 
+# -----------------------------
+# Uninstall helpers
+# -----------------------------
+function Get-OfficeC2RConfig {
+    $key = "HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration"
+    if (Test-Path $key) { return Get-ItemProperty $key }
+    return $null
+}
+
+function Get-OfficeExcludedApps {
+    $cfg = Get-OfficeC2RConfig
+    if ($cfg -and $cfg.ExcludedApps) {
+        return @($cfg.ExcludedApps -split '[,;]' | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLower() })
+    }
+    return @()
+}
+
+function Uninstall-OfficeComponents {
+    <#
+      Removes individual Office apps (e.g. Lync, Access) without touching the rest.
+      It re-runs setup.exe /configure with the apps added to <ExcludeApp>, and keeps
+      every app that is already excluded so nothing gets re-installed by accident.
+    #>
+    param(
+        [Parameter(Mandatory)][string[]]$Apps,
+        [string]$Language,
+        [string]$SetupExe = $script:setupExe,
+        [string]$ConfigsFolder = (Join-Path $script:scriptRoot "configs")
+    )
+
+    $cfg = Get-OfficeC2RConfig
+    if (-not $cfg) { throw "No Click-to-Run Office installation found." }
+    if (-not (Test-Path $SetupExe)) { throw "setup.exe not found: $SetupExe" }
+
+    # Product ID, language and bitness taken from the existing install
+    $productId = ($cfg.ProductReleaseIds -split ',' | Where-Object { $_ -match '2024' } | Select-Object -First 1)
+    if (-not $productId) { $productId = "ProPlus2024Volume" }
+    if (-not $Language)  { $Language = $cfg.ClientCulture }
+    if (-not $Language)  { $Language = "en-us" }
+    $edition = if ($cfg.Platform -eq "x86") { "32" } else { "64" }
+
+    # Already excluded + newly removed (case-insensitive, no duplicates)
+    $exclude = @(Get-OfficeExcludedApps) + @($Apps | ForEach-Object { $_.ToLower() })
+    $exclude = $exclude | Sort-Object -Unique
+
+    $sb = New-Object System.Text.StringBuilder
+    $null = $sb.AppendLine('<Configuration>')
+    $null = $sb.AppendLine("  <Add OfficeClientEdition=`"$edition`" Channel=`"PerpetualVL2024`">")
+    $null = $sb.AppendLine("    <Product ID=`"$productId`">")
+    $null = $sb.AppendLine("      <Language ID=`"$Language`" />")
+    foreach ($app in $exclude) {
+        $null = $sb.AppendLine("      <ExcludeApp ID=`"$app`" />")
+    }
+    $null = $sb.AppendLine('    </Product>')
+    $null = $sb.AppendLine('  </Add>')
+    $null = $sb.AppendLine('  <Display Level="Full" AcceptEULA="TRUE" />')
+    $null = $sb.AppendLine('</Configuration>')
+
+    if (!(Test-Path $ConfigsFolder)) { New-Item -ItemType Directory -Path $ConfigsFolder | Out-Null }
+    $xmlPath = Join-Path $ConfigsFolder "uninstall.xml"
+    $sb.ToString() | Out-File -Encoding utf8 $xmlPath
+
+    $p = Start-Process $SetupExe `
+            -ArgumentList "/configure `"$xmlPath`"" `
+            -WorkingDirectory (Split-Path $SetupExe) `
+            -Verb RunAs -Wait -PassThru
+    return $p.ExitCode
+}
+
+function Show-UninstallDialog {
+    $removable = @("Word","Excel","PowerPoint","Outlook","Access","Publisher","OneNote","Lync","OneDrive","Teams")
+    $excluded  = Get-OfficeExcludedApps
+    $installed = $removable | Where-Object { $excluded -notcontains $_.ToLower() }
+
+    if (-not (Get-OfficeC2RConfig)) {
+        [System.Windows.Forms.MessageBox]::Show("No Office Click-to-Run installation detected.") | Out-Null
+        return
+    }
+    if (-not $installed) {
+        [System.Windows.Forms.MessageBox]::Show("Nothing left to remove.") | Out-Null
+        return
+    }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Uninstall Office components"
+    $dlg.Size = New-Object System.Drawing.Size(320,420)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = "Tick the components to REMOVE:"
+    $lbl.Location = New-Object System.Drawing.Point(20,15)
+    $lbl.Size = New-Object System.Drawing.Size(260,20)
+    $dlg.Controls.Add($lbl)
+
+    $boxes = @{}
+    $y = 45
+    foreach ($app in $installed) {
+        $cb = New-Object System.Windows.Forms.CheckBox
+        $cb.Text = if ($app -eq "Lync") { "Lync (Skype for Business)" } else { $app }
+        $cb.Location = New-Object System.Drawing.Point(25,$y)
+        $cb.Size = New-Object System.Drawing.Size(240,25)
+        $dlg.Controls.Add($cb)
+        $boxes[$app] = $cb
+        $y += 28
+    }
+
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = "Uninstall"
+    $ok.Size = New-Object System.Drawing.Size(120,35)
+    $ok.Location = New-Object System.Drawing.Point(20,340)
+    $dlg.Controls.Add($ok)
+
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = "Cancel"
+    $cancel.Size = New-Object System.Drawing.Size(120,35)
+    $cancel.Location = New-Object System.Drawing.Point(160,340)
+    $cancel.Add_Click({ $dlg.Close() })
+    $dlg.Controls.Add($cancel)
+
+    $ok.Add_Click({
+        $selected = @($boxes.Keys | Where-Object { $boxes[$_].Checked })
+        if (-not $selected) { return }
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            "Remove: $($selected -join ', ')?`nClose all Office apps first.",
+            "Confirm", "YesNo", "Warning")
+        if ($answer -ne "Yes") { return }
+        try {
+            $code = Uninstall-OfficeComponents -Apps $selected
+            [System.Windows.Forms.MessageBox]::Show("Done (exit code $code).") | Out-Null
+            $dlg.Close()
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("Error: $($_.Exception.Message)") | Out-Null
+        }
+    })
+
+    $dlg.ShowDialog() | Out-Null
+}
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Office 2024 Installer"
 $form.Size = New-Object System.Drawing.Size(420,700)
@@ -188,6 +328,17 @@ $generateBtn.Add_Click({
 
     [System.Windows.Forms.MessageBox]::Show("XML generated:`n$xmlPath")
 })
+
+# -----------------------------
+# Uninstall Components Button
+# -----------------------------
+$uninstallBtn = New-Object System.Windows.Forms.Button
+$uninstallBtn.Text = "Uninstall Components"
+$uninstallBtn.Size = New-Object System.Drawing.Size(150,40)
+$uninstallBtn.Location = New-Object System.Drawing.Point(200, 600)
+$form.Controls.Add($uninstallBtn)
+
+$uninstallBtn.Add_Click({ Show-UninstallDialog })
 
 # -----------------------------
 # Cancel Button
