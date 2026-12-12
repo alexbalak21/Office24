@@ -1,9 +1,100 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
 
-# Root folder of the script (where setup.exe is located)
-$scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$setupExe   = Join-Path $scriptRoot "setup.exe"
+# -----------------------------
+# Paths (works as .ps1 AND as a PS2EXE .exe)
+# -----------------------------
+# $PSScriptRoot is filled when running the .ps1; inside a PS2EXE exe it is empty,
+# so fall back to the folder that contains the exe.
+if ($PSScriptRoot) {
+    $scriptRoot = $PSScriptRoot
+} else {
+    $scriptRoot = Split-Path -Parent ([System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName)
+}
+$setupExe      = Join-Path $scriptRoot "setup.exe"
+$configsFolder = Join-Path $scriptRoot "configs"
+
+# Office 2024 volume settings
+$channel  = "PerpetualVL2024"
+$mainId   = "ProPlus2024Volume"
+$mainKey  = "XJ2XN-FW8RK-P4HMP-DKDBV-GCVGB"
+
+# -----------------------------
+# General helpers
+# -----------------------------
+function Show-Message {
+    param(
+        [string]$Text,
+        [string]$Title = "Office 2024 Deployment",
+        [string]$Icon  = "Information"
+    )
+    [void][System.Windows.Forms.MessageBox]::Show($Text, $Title, "OK", $Icon)
+}
+
+function Save-TextFile {
+    # UTF-8 without BOM, creates the folder if needed
+    param([string]$Path, [string]$Text)
+    $folder = Split-Path -Parent $Path
+    if (-not (Test-Path $folder)) { [void](New-Item -ItemType Directory -Path $folder) }
+    [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Test-SetupExe {
+    if (-not (Test-Path $setupExe)) {
+        Show-Message "setup.exe was not found next to this program:`n$setupExe" "Office 2024 Deployment" "Error"
+        return $false
+    }
+    return $true
+}
+
+function Invoke-Setup {
+    # Mode = "download" or "configure". Returns the exit code of setup.exe.
+    param([string]$Mode, [string]$XmlPath)
+    $p = Start-Process -FilePath $setupExe `
+            -ArgumentList "/$Mode `"$XmlPath`"" `
+            -WorkingDirectory $scriptRoot `
+            -Verb RunAs -Wait -PassThru
+    return $p.ExitCode
+}
+
+# -----------------------------
+# Config XML builder
+# -----------------------------
+# Apps that can be removed from ProPlus with <ExcludeApp>
+$excludableApps = @("Word","Excel","PowerPoint","Outlook","Access","Publisher","OneNote","Lync","OneDrive","Teams")
+
+# Visio / Project are NOT apps of ProPlus: they are separate products
+$extraProducts = @{
+    "Visio"   = "VisioPro2024Volume"
+    "Project" = "ProjectPro2024Volume"
+}
+
+function New-OfficeConfigXml {
+    param(
+        [Parameter(Mandatory)][string]$Language,
+        [string[]]$ExcludeApps = @(),
+        [string[]]$AddProducts = @()
+    )
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('<Configuration>')
+    [void]$sb.AppendLine("  <Add OfficeClientEdition=`"64`" Channel=`"$channel`">")
+    [void]$sb.AppendLine("    <Product ID=`"$mainId`" PIDKEY=`"$mainKey`">")
+    [void]$sb.AppendLine("      <Language ID=`"$Language`" />")
+    foreach ($app in $ExcludeApps) {
+        [void]$sb.AppendLine("      <ExcludeApp ID=`"$app`" />")
+    }
+    [void]$sb.AppendLine('    </Product>')
+    foreach ($name in $AddProducts) {
+        [void]$sb.AppendLine("    <Product ID=`"$($extraProducts[$name])`">")
+        [void]$sb.AppendLine("      <Language ID=`"$Language`" />")
+        [void]$sb.AppendLine('    </Product>')
+    }
+    [void]$sb.AppendLine('  </Add>')
+    [void]$sb.AppendLine('</Configuration>')
+    return $sb.ToString()
+}
 
 # -----------------------------
 # Uninstall helpers
@@ -30,18 +121,16 @@ function Uninstall-OfficeComponents {
     #>
     param(
         [Parameter(Mandatory)][string[]]$Apps,
-        [string]$Language,
-        [string]$SetupExe = $script:setupExe,
-        [string]$ConfigsFolder = (Join-Path $script:scriptRoot "configs")
+        [string]$Language
     )
 
     $cfg = Get-OfficeC2RConfig
     if (-not $cfg) { throw "No Click-to-Run Office installation found." }
-    if (-not (Test-Path $SetupExe)) { throw "setup.exe not found: $SetupExe" }
+    if (-not (Test-Path $setupExe)) { throw "setup.exe not found: $setupExe" }
 
     # Product ID, language and bitness taken from the existing install
     $productId = ($cfg.ProductReleaseIds -split ',' | Where-Object { $_ -match '2024' } | Select-Object -First 1)
-    if (-not $productId) { $productId = "ProPlus2024Volume" }
+    if (-not $productId) { $productId = $mainId }
     if (-not $Language)  { $Language = $cfg.ClientCulture }
     if (-not $Language)  { $Language = "en-us" }
     $edition = if ($cfg.Platform -eq "x86") { "32" } else { "64" }
@@ -51,40 +140,35 @@ function Uninstall-OfficeComponents {
     $exclude = $exclude | Sort-Object -Unique
 
     $sb = New-Object System.Text.StringBuilder
-    $null = $sb.AppendLine('<Configuration>')
-    $null = $sb.AppendLine("  <Add OfficeClientEdition=`"$edition`" Channel=`"PerpetualVL2024`">")
-    $null = $sb.AppendLine("    <Product ID=`"$productId`">")
-    $null = $sb.AppendLine("      <Language ID=`"$Language`" />")
+    [void]$sb.AppendLine('<Configuration>')
+    [void]$sb.AppendLine("  <Add OfficeClientEdition=`"$edition`" Channel=`"$channel`">")
+    [void]$sb.AppendLine("    <Product ID=`"$productId`">")
+    [void]$sb.AppendLine("      <Language ID=`"$Language`" />")
     foreach ($app in $exclude) {
-        $null = $sb.AppendLine("      <ExcludeApp ID=`"$app`" />")
+        [void]$sb.AppendLine("      <ExcludeApp ID=`"$app`" />")
     }
-    $null = $sb.AppendLine('    </Product>')
-    $null = $sb.AppendLine('  </Add>')
-    $null = $sb.AppendLine('  <Display Level="Full" AcceptEULA="TRUE" />')
-    $null = $sb.AppendLine('</Configuration>')
+    [void]$sb.AppendLine('    </Product>')
+    [void]$sb.AppendLine('  </Add>')
+    [void]$sb.AppendLine('  <Display Level="Full" AcceptEULA="TRUE" />')
+    [void]$sb.AppendLine('</Configuration>')
 
-    if (!(Test-Path $ConfigsFolder)) { New-Item -ItemType Directory -Path $ConfigsFolder | Out-Null }
-    $xmlPath = Join-Path $ConfigsFolder "uninstall.xml"
-    $sb.ToString() | Out-File -Encoding utf8 $xmlPath
+    $xmlPath = Join-Path $configsFolder "uninstall.xml"
+    Save-TextFile $xmlPath $sb.ToString()
 
-    $p = Start-Process $SetupExe `
-            -ArgumentList "/configure `"$xmlPath`"" `
-            -WorkingDirectory (Split-Path $SetupExe) `
-            -Verb RunAs -Wait -PassThru
-    return $p.ExitCode
+    return (Invoke-Setup -Mode "configure" -XmlPath $xmlPath)
 }
 
 function Show-UninstallDialog {
-    $removable = @("Word","Excel","PowerPoint","Outlook","Access","Publisher","OneNote","Lync","OneDrive","Teams")
-    $excluded  = Get-OfficeExcludedApps
-    $installed = $removable | Where-Object { $excluded -notcontains $_.ToLower() }
-
     if (-not (Get-OfficeC2RConfig)) {
-        [System.Windows.Forms.MessageBox]::Show("No Office Click-to-Run installation detected.") | Out-Null
+        Show-Message "No Office Click-to-Run installation detected."
         return
     }
-    if (-not $installed) {
-        [System.Windows.Forms.MessageBox]::Show("Nothing left to remove.") | Out-Null
+
+    $excluded  = Get-OfficeExcludedApps
+    $installed = @($excludableApps | Where-Object { $excluded -notcontains $_.ToLower() })
+
+    if ($installed.Count -eq 0) {
+        Show-Message "Nothing left to remove."
         return
     }
 
@@ -128,23 +212,31 @@ function Show-UninstallDialog {
 
     $ok.Add_Click({
         $selected = @($boxes.Keys | Where-Object { $boxes[$_].Checked })
-        if (-not $selected) { return }
+        if ($selected.Count -eq 0) { return }
+
         $answer = [System.Windows.Forms.MessageBox]::Show(
             "Remove: $($selected -join ', ')?`nClose all Office apps first.",
             "Confirm", "YesNo", "Warning")
         if ($answer -ne "Yes") { return }
+
         try {
+            $dlg.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
             $code = Uninstall-OfficeComponents -Apps $selected
-            [System.Windows.Forms.MessageBox]::Show("Done (exit code $code).") | Out-Null
+            $dlg.Cursor = [System.Windows.Forms.Cursors]::Default
+            Show-Message "Done (exit code $code)."
             $dlg.Close()
         } catch {
-            [System.Windows.Forms.MessageBox]::Show("Error: $($_.Exception.Message)") | Out-Null
+            $dlg.Cursor = [System.Windows.Forms.Cursors]::Default
+            Show-Message "Error: $($_.Exception.Message)" "Office 2024 Deployment" "Error"
         }
     })
 
-    $dlg.ShowDialog() | Out-Null
+    [void]$dlg.ShowDialog()
 }
 
+# -----------------------------
+# Main form
+# -----------------------------
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Office 2024 Installer"
 $form.Size = New-Object System.Drawing.Size(420,700)
@@ -152,9 +244,7 @@ $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
 
-# -----------------------------
-# Language Dropdown
-# -----------------------------
+# Language dropdown
 $langLabel = New-Object System.Windows.Forms.Label
 $langLabel.Text = "Choose Language:"
 $langLabel.Location = New-Object System.Drawing.Point(20,20)
@@ -165,24 +255,20 @@ $langDropdown = New-Object System.Windows.Forms.ComboBox
 $langDropdown.Location = New-Object System.Drawing.Point(20,45)
 $langDropdown.Size = New-Object System.Drawing.Size(200,25)
 $langDropdown.DropDownStyle = "DropDownList"
-$langDropdown.Items.Add("fr-fr")
-$langDropdown.Items.Add("en-us")
+[void]$langDropdown.Items.Add("fr-fr")   # [void] stops the "0" / "1" popups
+[void]$langDropdown.Items.Add("en-us")
 $langDropdown.SelectedIndex = 0
 $form.Controls.Add($langDropdown)
 
-# -----------------------------
-# Scrollable Panel for Checkboxes
-# -----------------------------
+# Scrollable panel for checkboxes
 $panel = New-Object System.Windows.Forms.Panel
 $panel.Location = New-Object System.Drawing.Point(20,90)
 $panel.Size = New-Object System.Drawing.Size(360,380)
 $panel.AutoScroll = $true
 $form.Controls.Add($panel)
 
-# -----------------------------
-# App Checkboxes
-# -----------------------------
-$apps = @{
+# App checkboxes ([ordered] keeps the display order)
+$apps = [ordered]@{
     "Word"       = $true
     "Excel"      = $true
     "PowerPoint" = $true
@@ -199,7 +285,6 @@ $apps = @{
 
 $checkboxes = @{}
 $y = 10
-
 foreach ($app in $apps.Keys) {
     $cb = New-Object System.Windows.Forms.CheckBox
     $cb.Text = $app
@@ -211,9 +296,22 @@ foreach ($app in $apps.Keys) {
     $y += 30
 }
 
-# -----------------------------
-# Download Button
-# -----------------------------
+# Reads the checkboxes: returns the apps to exclude and the extra products to add
+function Get-Selection {
+    $exclude = @()
+    $extras  = @()
+    foreach ($app in $apps.Keys) {
+        $checked = $checkboxes[$app].Checked
+        if ($extraProducts.ContainsKey($app)) {
+            if ($checked) { $extras += $app }
+        } elseif (-not $checked) {
+            $exclude += $app
+        }
+    }
+    return @{ Exclude = $exclude; Extras = $extras }
+}
+
+# Download button
 $downloadBtn = New-Object System.Windows.Forms.Button
 $downloadBtn.Text = "Download"
 $downloadBtn.Size = New-Object System.Drawing.Size(150,40)
@@ -221,36 +319,25 @@ $downloadBtn.Location = New-Object System.Drawing.Point(20, 500)
 $form.Controls.Add($downloadBtn)
 
 $downloadBtn.Add_Click({
-    $selectedLang = $langDropdown.SelectedItem
+    if (-not (Test-SetupExe)) { return }
+    try {
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        $sel = Get-Selection
+        # Download everything for the language (no ExcludeApp), so any later selection works
+        $xml = New-OfficeConfigXml -Language $langDropdown.SelectedItem -AddProducts $sel.Extras
+        $downloadPath = Join-Path $configsFolder "download.xml"
+        Save-TextFile $downloadPath $xml
 
-    $sb = New-Object System.Text.StringBuilder
-    $null = $sb.AppendLine('<Configuration>')
-    $null = $sb.AppendLine('  <Add OfficeClientEdition="64" Channel="PerpetualVL2024">')
-    $null = $sb.AppendLine('    <Product ID="ProPlus2024Volume" PIDKEY="XJ2XN-FW8RK-P4HMP-DKDBV-GCVGB">')
-    $null = $sb.AppendLine("      <Language ID=""$selectedLang"" />")
-    $null = $sb.AppendLine('    </Product>')
-    $null = $sb.AppendLine('  </Add>')
-    $null = $sb.AppendLine('</Configuration>')
-
-    $configsFolder = Join-Path $scriptRoot "configs"
-    if (!(Test-Path $configsFolder)) { New-Item -ItemType Directory -Path $configsFolder | Out-Null }
-
-    $downloadPath = Join-Path $configsFolder "download.xml"
-    $sb.ToString() | Out-File -Encoding utf8 $downloadPath
-
-    $absoluteDownload = (Resolve-Path $downloadPath).Path
-
-    Start-Process $setupExe `
-        -ArgumentList "/download `"$absoluteDownload`"" `
-        -WorkingDirectory $scriptRoot `
-        -Wait
-
-    [System.Windows.Forms.MessageBox]::Show("Download started.")
+        $code = Invoke-Setup -Mode "download" -XmlPath $downloadPath
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        Show-Message "Download finished (exit code $code)."
+    } catch {
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        Show-Message "Error: $($_.Exception.Message)" "Office 2024 Deployment" "Error"
+    }
 })
 
-# -----------------------------
-# Install Button
-# -----------------------------
+# Install button
 $installBtn = New-Object System.Windows.Forms.Button
 $installBtn.Text = "Install"
 $installBtn.Size = New-Object System.Drawing.Size(150,40)
@@ -258,43 +345,24 @@ $installBtn.Location = New-Object System.Drawing.Point(200, 500)
 $form.Controls.Add($installBtn)
 
 $installBtn.Add_Click({
-    $selectedLang = $langDropdown.SelectedItem
+    if (-not (Test-SetupExe)) { return }
+    try {
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        $sel = Get-Selection
+        $xml = New-OfficeConfigXml -Language $langDropdown.SelectedItem -ExcludeApps $sel.Exclude -AddProducts $sel.Extras
+        $configPath = Join-Path $configsFolder "generated.xml"
+        Save-TextFile $configPath $xml
 
-    $sb = New-Object System.Text.StringBuilder
-    $null = $sb.AppendLine('<Configuration>')
-    $null = $sb.AppendLine('  <Add OfficeClientEdition="64" Channel="PerpetualVL2024">')
-    $null = $sb.AppendLine('    <Product ID="ProPlus2024Volume" PIDKEY="XJ2XN-FW8RK-P4HMP-DKDBV-GCVGB">')
-    $null = $sb.AppendLine("      <Language ID=""$selectedLang"" />")
-
-    foreach ($app in $apps.Keys) {
-        if (-not $checkboxes[$app].Checked) {
-            $null = $sb.AppendLine("      <ExcludeApp ID=""$app"" />")
-        }
+        $code = Invoke-Setup -Mode "configure" -XmlPath $configPath
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        Show-Message "Installation finished (exit code $code)."
+    } catch {
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        Show-Message "Error: $($_.Exception.Message)" "Office 2024 Deployment" "Error"
     }
-
-    $null = $sb.AppendLine('    </Product>')
-    $null = $sb.AppendLine('  </Add>')
-    $null = $sb.AppendLine('</Configuration>')
-
-    $configsFolder = Join-Path $scriptRoot "configs"
-    if (!(Test-Path $configsFolder)) { New-Item -ItemType Directory -Path $configsFolder | Out-Null }
-
-    $configPath = Join-Path $configsFolder "generated.xml"
-    $sb.ToString() | Out-File -Encoding utf8 $configPath
-
-    $absoluteConfig = (Resolve-Path $configPath).Path
-
-    Start-Process $setupExe `
-        -ArgumentList "/configure `"$absoluteConfig`"" `
-        -WorkingDirectory $scriptRoot `
-        -Wait
-
-    [System.Windows.Forms.MessageBox]::Show("Installation started.")
 })
 
-# -----------------------------
-# Generate XML Only Button
-# -----------------------------
+# Generate XML only button
 $generateBtn = New-Object System.Windows.Forms.Button
 $generateBtn.Text = "Generate XML Only"
 $generateBtn.Size = New-Object System.Drawing.Size(330,40)
@@ -302,36 +370,18 @@ $generateBtn.Location = New-Object System.Drawing.Point(20, 550)
 $form.Controls.Add($generateBtn)
 
 $generateBtn.Add_Click({
-    $selectedLang = $langDropdown.SelectedItem
-
-    $sb = New-Object System.Text.StringBuilder
-    $null = $sb.AppendLine('<Configuration>')
-    $null = $sb.AppendLine('  <Add OfficeClientEdition="64" Channel="PerpetualVL2024">')
-    $null = $sb.AppendLine('    <Product ID="ProPlus2024Volume" PIDKEY="XJ2XN-FW8RK-P4HMP-DKDBV-GCVGB">')
-    $null = $sb.AppendLine("      <Language ID=""$selectedLang"" />")
-
-    foreach ($app in $apps.Keys) {
-        if (-not $checkboxes[$app].Checked) {
-            $null = $sb.AppendLine("      <ExcludeApp ID=""$app"" />")
-        }
+    try {
+        $sel = Get-Selection
+        $xml = New-OfficeConfigXml -Language $langDropdown.SelectedItem -ExcludeApps $sel.Exclude -AddProducts $sel.Extras
+        $xmlPath = Join-Path $configsFolder "generated.xml"
+        Save-TextFile $xmlPath $xml
+        Show-Message "XML generated:`n$xmlPath"
+    } catch {
+        Show-Message "Error: $($_.Exception.Message)" "Office 2024 Deployment" "Error"
     }
-
-    $null = $sb.AppendLine('    </Product>')
-    $null = $sb.AppendLine('  </Add>')
-    $null = $sb.AppendLine('</Configuration>')
-
-    $configsFolder = Join-Path $scriptRoot "configs"
-    if (!(Test-Path $configsFolder)) { New-Item -ItemType Directory -Path $configsFolder | Out-Null }
-
-    $xmlPath = Join-Path $configsFolder "generated.xml"
-    $sb.ToString() | Out-File -Encoding utf8 $xmlPath
-
-    [System.Windows.Forms.MessageBox]::Show("XML generated:`n$xmlPath")
 })
 
-# -----------------------------
-# Uninstall Components Button
-# -----------------------------
+# Uninstall components button
 $uninstallBtn = New-Object System.Windows.Forms.Button
 $uninstallBtn.Text = "Uninstall Components"
 $uninstallBtn.Size = New-Object System.Drawing.Size(150,40)
@@ -340,17 +390,14 @@ $form.Controls.Add($uninstallBtn)
 
 $uninstallBtn.Add_Click({ Show-UninstallDialog })
 
-# -----------------------------
-# Cancel Button
-# -----------------------------
+# Cancel button
 $cancelBtn = New-Object System.Windows.Forms.Button
 $cancelBtn.Text = "Cancel"
 $cancelBtn.Size = New-Object System.Drawing.Size(150,40)
 $cancelBtn.Location = New-Object System.Drawing.Point(20, 600)
 $form.Controls.Add($cancelBtn)
 
-$cancelBtn.Add_Click({
-    $form.Close()
-})
+$cancelBtn.Add_Click({ $form.Close() })
 
-$form.ShowDialog()
+# [void] stops the DialogResult being shown as a popup in the exe
+[void]$form.ShowDialog()
